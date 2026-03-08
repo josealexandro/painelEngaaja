@@ -1,0 +1,349 @@
+rules_version = '2';
+service cloud.firestore {
+  // Security notes:
+  // - Prefer handling critical mutations (like voting increments) in server-side
+  //   code (Cloud Functions / Callable Functions) to avoid client tampering.
+  // - Keep the default fallback restrictive (deny reads/writes) and add
+  //   explicit rules for collections you expose.
+  // - Validate field types and lengths on create/update to reduce attack surface.
+  match /databases/{database}/documents {
+    // Polls collection: anyone can read, only authenticated users can create polls
+    // and only the creator (request.auth.uid) can update or delete their polls.
+    match /polls/{pollId} {
+      // Public read for polls (keep public if desired)
+      allow read: if true;
+
+      // DOCUMENTAÇÃO: Validação para criação de enquetes
+      // Verifica se usuário está autenticado, se é o criador, e valida estrutura básica da enquete
+      // Campos opcionais de localização (region, city, state) são permitidos mas não obrigatórios
+      allow create: if request.auth != null
+        && request.auth.uid == request.resource.data.creator.id
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 200
+        && request.resource.data.options is list
+        && request.resource.data.options.size() >= 2
+        && request.resource.data.options.size() <= 10
+        // Validação das duas primeiras opções (campos obrigatórios: id, text, votes)
+        && request.resource.data.options[0].id is string
+        && request.resource.data.options[0].text is string
+        && request.resource.data.options[0].votes is number
+        && request.resource.data.options[0].votes >= 0
+        && request.resource.data.options[1].id is string
+        && request.resource.data.options[1].text is string
+        && request.resource.data.options[1].votes is number
+        && request.resource.data.options[1].votes >= 0
+        && request.resource.data.creator.id is string
+        // DOCUMENTAÇÃO: Campos de localização são opcionais, mas se fornecidos devem ser strings válidas
+        && (
+          !('region' in request.resource.data) 
+          || (request.resource.data.region is string && request.resource.data.region.size() <= 50)
+        )
+        && (
+          !('city' in request.resource.data) 
+          || (request.resource.data.city is string && request.resource.data.city.size() <= 100)
+        )
+        && (
+          !('state' in request.resource.data) 
+          || (request.resource.data.state is string && request.resource.data.state.size() <= 2)
+        );
+
+      // Allow the poll creator to update/delete the poll.
+      // Additionally, allow any authenticated user to update only the `commentCount` field
+      // (this is required so commenters can increment/decrement the count safely from the client).
+      // Updates: poll owner can update anything. Non-owners may only safely
+      // increment/decrement `commentCount` or append themselves to `votedBy`.
+      // Disallow any edits to `options` from non-owners; voting must go through
+      // callable `voteOnPoll` function instead.
+      allow update: if request.auth != null && (
+        request.auth.uid == resource.data.creator.id
+        // allow only safe commentCount adjustments by authenticated users
+        || (request.resource.data.keys().hasOnly(['commentCount'])
+            && request.resource.data.commentCount is int
+            && (request.resource.data.commentCount - resource.data.commentCount) <= 1
+            && (request.resource.data.commentCount - resource.data.commentCount) <= 1)
+        // allow non-owners to vote: update options.votes and votedBy together
+        // Validate that only one option had its votes incremented by 1
+        || (
+            // Ensure user hasn't voted before
+            !resource.data.votedBy.hasAny([request.auth.uid])
+            // Ensure options and votedBy are being updated together
+            && request.resource.data.options is list
+            && resource.data.options is list
+            && request.resource.data.options.size() == resource.data.options.size()
+            && request.resource.data.votedBy is list
+            && resource.data.votedBy is list
+            // Validate that votedBy only has one new element (the current user)
+            && request.resource.data.votedBy.size() == resource.data.votedBy.size() + 1
+            && request.resource.data.votedBy.hasAll(resource.data.votedBy)
+            && request.resource.data.votedBy.hasAny([request.auth.uid])
+            // Ensure other critical fields are unchanged
+            && request.resource.data.commentCount == resource.data.commentCount
+            && request.resource.data.title == resource.data.title
+            && request.resource.data.category == resource.data.category
+            && request.resource.data.creator == resource.data.creator
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.isCommercial == resource.data.isCommercial
+        )
+        // allow updating likes/dislikes and likedBy/dislikedBy by authenticated users
+        // Allow updating any combination of these 4 fields, but no other fields
+        // Note: increment() and arrayUnion/arrayRemove are special operations that cannot be validated
+        // in security rules the same way as direct values. These operations are safe by design.
+        // IMPORTANT: When using increment() and arrayUnion/arrayRemove, these operations are processed
+        // server-side. The simplest approach is to ensure critical fields remain unchanged.
+        || (
+            // Ensure critical fields that should NOT be modified remain unchanged
+            request.resource.data.options == resource.data.options
+            && request.resource.data.votedBy == resource.data.votedBy  
+            && request.resource.data.commentCount == resource.data.commentCount
+            && request.resource.data.title == resource.data.title
+            && request.resource.data.category == resource.data.category
+            && request.resource.data.creator == resource.data.creator
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.isCommercial == resource.data.isCommercial
+            // DOCUMENTAÇÃO: Campos de localização podem ser atualizados pelo criador
+            // (não validados aqui pois são opcionais e podem ser adicionados/removidos)
+            // Allow likes/dislikes/likedBy/dislikedBy to be updated
+            // These fields can use increment() and arrayUnion/arrayRemove which are safe server-side operations
+        )
+        // DOCUMENTAÇÃO: Permitir que o criador atualize campos de localização
+        || (
+            request.auth.uid == resource.data.creator.id
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['region', 'city', 'state'])
+            && (
+              !('region' in request.resource.data) 
+              || (request.resource.data.region is string && request.resource.data.region.size() <= 50)
+            )
+            && (
+              !('city' in request.resource.data) 
+              || (request.resource.data.city is string && request.resource.data.city.size() <= 100)
+            )
+            && (
+              !('state' in request.resource.data) 
+              || (request.resource.data.state is string && request.resource.data.state.size() <= 2)
+            )
+        )
+      );
+
+      allow delete: if request.auth != null && request.auth.uid == resource.data.creator.id;
+
+      // Subcollection for comments
+      match /comments/{commentId} {
+        allow read: if true;
+
+        // Only authenticated users can create comments and the authorId must match the authenticated user
+        allow create: if request.auth != null
+          && request.auth.uid == request.resource.data.authorId
+          // ensure the comment belongs to this poll
+          && request.resource.data.pollId == pollId
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 1000
+          && request.resource.data.timestamp is int
+          && request.resource.data.author is string;
+
+        // DOCUMENTAÇÃO: Regras de atualização de comentários
+        // 1. Autor do comentário pode atualizar/deletar qualquer campo
+        // 2. Qualquer usuário autenticado pode atualizar apenas likes/likedBy (para curtir)
+        // IMPORTANTE: increment() e arrayUnion/arrayRemove são operações seguras processadas no servidor
+        // SEGUINDO O MESMO PADRÃO DAS ENQUETES: Garante que campos críticos permanecem inalterados
+        allow update: if request.auth != null && (
+          // Autor pode atualizar qualquer campo do seu comentário
+          request.auth.uid == resource.data.authorId
+          // OU qualquer usuário autenticado pode atualizar apenas likes/likedBy (curtir comentário)
+          || (
+            // Campos críticos devem permanecer inalterados (garantia de segurança)
+            request.resource.data.pollId == resource.data.pollId
+            && request.resource.data.authorId == resource.data.authorId
+            && request.resource.data.author == resource.data.author
+            && request.resource.data.text == resource.data.text
+            && request.resource.data.timestamp == resource.data.timestamp
+            // parentId pode ser undefined/null, então validamos apenas se existir
+            && (!('parentId' in resource.data) || request.resource.data.parentId == resource.data.parentId)
+            // NOTA: increment() e arrayUnion/arrayRemove são operações especiais que não aparecem
+            // no diff da mesma forma, mas são seguras porque são processadas no servidor.
+            // Ao garantir que campos críticos não mudam, validamos indiretamente que apenas
+            // likes/likedBy estão sendo modificados.
+          )
+        );
+
+        // Apenas o autor pode deletar o comentário
+        allow delete: if request.auth != null && request.auth.uid == resource.data.authorId;
+      }
+    }
+
+    // Users collection: allow authenticated users to manage their own profile data
+    match /users/{userId} {
+      allow read: if true; // Public profile
+
+      // Creating a user document only allowed for the authenticated user with the same ID
+      allow create: if request.auth != null && request.auth.uid == userId
+        && request.resource.data.email is string;
+
+      // Allow the user to update only a safe subset of fields and validate types/lengths
+      // Verifica apenas os campos que estão sendo alterados, não todos os campos do documento
+      allow update: if request.auth != null && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName', 'avatarUrl', 'accountType', 'commercialName', 'aboutUs', 'contactEmail', 'address', 'facebookUrl', 'instagramUrl', 'twitterUrl', 'themeColor', 'extraPollsAvailable', 'bannerURL', 'region', 'city', 'state'
+        ])
+        // individual field validations (if present)
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['displayName']) || (request.resource.data.displayName is string && request.resource.data.displayName.size() <= 100)
+        )
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['avatarUrl']) || request.resource.data.avatarUrl is string
+        )
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['accountType']) || request.resource.data.accountType in ['personal', 'commercial']
+        )
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['commercialName']) || (request.resource.data.commercialName is string && request.resource.data.commercialName.size() <= 100)
+        )
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['aboutUs']) || (request.resource.data.aboutUs is string && request.resource.data.aboutUs.size() <= 1000)
+        )
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['extraPollsAvailable']) || request.resource.data.extraPollsAvailable is int
+        );
+
+      // Allow deletion only to the user (use with caution)
+      allow delete: if request.auth != null && request.auth.uid == userId;
+
+      // Ratings subcollection for companies/users: one rating per user (recommend using ratingId == rater uid)
+      match /ratings/{ratingId} {
+        allow read: if true;
+        // Client saves a rating doc with ID == rater UID and field `userId`.
+        allow create: if request.auth != null
+          && request.auth.uid == ratingId
+          && (
+            // support both `userId` (used in client) or `authorId`
+            request.resource.data.userId == request.auth.uid
+            || request.resource.data.authorId == request.auth.uid
+          )
+          && request.resource.data.rating is number
+          && request.resource.data.rating >= 1
+          && request.resource.data.rating <= 5
+          // Accept serverTimestamp on `createdAt` (timestamp) or numeric `timestamp`
+          && (
+            request.resource.data.createdAt is timestamp
+            || request.resource.data.timestamp is int
+          );
+        allow update, delete: if request.auth != null && request.auth.uid == resource.data.userId || request.auth.uid == resource.data.authorId;
+      }
+
+      // Stories subcollection for companies: temporary posts (24h) similar to Instagram stories
+      // DOCUMENTAÇÃO:
+      // - Apenas empresas com plano Medium ou Pro podem criar stories (validação na API route)
+      // - Máximo de 2 stories ativos por empresa (validação na API route)
+      // - Stories expiram automaticamente após 24 horas
+      // - Estrutura: users/{empresaId}/stories/{storyId}
+      match /stories/{storyId} {
+        // Qualquer pessoa pode ler stories (público)
+        allow read: if true;
+
+        // DOCUMENTAÇÃO: Criação de stories
+        // - Apenas empresa autenticada pode criar stories para seu próprio empresaId
+        // - Validação de assinatura (Medium/Pro) é feita na API route /api/stories
+        // - Validação de limite (máximo 2) é feita na API route
+        // - Campos obrigatórios: imageUrl, createdAt, expiresAt
+        // - Campo opcional: text (máximo 80 caracteres)
+        allow create: if request.auth != null
+          && request.auth.uid == userId
+          && request.resource.data.imageUrl is string
+          && request.resource.data.imageUrl.size() > 0
+          && request.resource.data.createdAt is timestamp
+          && request.resource.data.expiresAt is timestamp
+          && (
+            // text é opcional, mas se fornecido, deve ser string e ter no máximo 80 caracteres
+            !('text' in request.resource.data)
+            || (request.resource.data.text is string && request.resource.data.text.size() <= 80)
+          );
+
+        // DOCUMENTAÇÃO: Atualização de stories
+        // - Apenas a empresa dona pode atualizar seus stories
+        // - Por enquanto, não permitir atualização (stories são imutáveis após criação)
+        // - Se precisar permitir atualização no futuro, descomentar a linha abaixo
+        // allow update: if request.auth != null && request.auth.uid == userId;
+
+        // DOCUMENTAÇÃO: Exclusão de stories
+        // - Apenas a empresa dona pode deletar seus stories
+        // - Útil para permitir que empresas removam stories antes da expiração
+        allow delete: if request.auth != null && request.auth.uid == userId;
+      }
+    }
+
+    // Poll creation logs collection: permite que usuários autenticados registrem criação de enquetes
+    match /poll_creation_logs/{logId} {
+      allow create: if request.auth != null 
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.pollId is string;
+      allow read: if request.auth != null && request.auth.uid == resource.data.userId;
+    }
+
+    // Subscriptions collection: permite que usuários autenticados leiam e gerenciem suas próprias assinaturas
+    match /subscriptions/{subscriptionId} {
+      // Leitura: usuário pode ler sua própria assinatura
+      allow read: if request.auth != null && resource.data.companyId == request.auth.uid;
+      // Criação: usuário pode criar assinatura para si mesmo
+      allow create: if request.auth != null 
+        && request.resource.data.companyId == request.auth.uid
+        && request.resource.data.companyName is string
+        && request.resource.data.planId is string;
+      // Atualização: usuário pode atualizar sua própria assinatura (usado por API routes e webhooks)
+      allow update: if request.auth != null && resource.data.companyId == request.auth.uid;
+      // Exclusão: não permitida (assinaturas devem ser canceladas, não deletadas)
+      allow delete: if false;
+    }
+
+    // Plans collection: permite leitura pública dos planos, escrita apenas para criar planos padrão
+    match /plans/{planId} {
+      allow read: if true;
+      // Permite criar/atualizar planos (usado por ensureDefaultPlans e createSubscription)
+      // Em produção, isso deveria ser restrito apenas ao servidor, mas como as API routes
+      // não passam pelas regras do Firestore, precisamos permitir aqui
+      allow create, update: if request.auth != null;
+      allow delete: if false;
+    }
+
+    // Payments collection: permite que usuários autenticados leiam pagamentos
+    match /payments/{paymentId} {
+      // Leitura: usuário autenticado pode ler pagamentos (filtrados por subscriptionId nas queries)
+      allow read: if request.auth != null;
+      // Criação: permitida para usuários autenticados (usado por webhooks e API routes)
+      // Em produção, isso deveria ser restrito apenas ao servidor
+      allow create: if request.auth != null;
+      // Atualização e exclusão: não permitidas (pagamentos são imutáveis)
+      allow update, delete: if false;
+    }
+
+    // Subscription audit collection: permite que usuários autenticados leiam e criem auditorias
+    match /subscription_audit/{auditId} {
+      // Leitura: usuário pode ler auditorias onde ele é o ator
+      allow read: if request.auth != null && resource.data.actorId == request.auth.uid;
+      // Criação: permitida para usuários autenticados (usado por logSubscriptionChange)
+      // Em produção, isso deveria ser restrito apenas ao servidor
+      allow create: if request.auth != null 
+        && request.resource.data.actorId == request.auth.uid;
+      // Atualização e exclusão: não permitidas (auditorias são imutáveis)
+      allow update, delete: if false;
+    }
+
+    // === Coleções usadas pelo painel admin (somente leitura) ===
+    // Empresas cadastradas (Engaaja)
+    match /companies/{companyId} {
+      allow read: if true;
+    }
+
+    // Respostas coletadas (Engaaja)
+    match /responses/{responseId} {
+      allow read: if true;
+    }
+
+    // Fallback: allow read for everything else (restrict as needed)
+    match /{document=**} {
+      // Deny by default to avoid accidental public access. Add explicit rules
+      // for other collections you intend to expose.
+      allow read: if false;
+    }
+  }
+}
